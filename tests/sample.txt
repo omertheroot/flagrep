@@ -1,0 +1,26 @@
+Flagrep sample data
+
+[Search and context]
+09:15:00 INFO  Backup started
+09:15:02 WARN  Connection Refused on port 8080; retrying in 5 seconds
+09:15:07 INFO  Backup complete
+status: 200
+status: 404
+status: 503
+
+[Plain text]
+flag{plain_text}
+FLAG{mixed_case}
+
+[Single layer]
+Base64: ZmxhZ3tiYXNlNjRfbWVzc2FnZX0=
+Hex: 666c61677b6865785f6d6573736167657d
+ROT13: synt{ebg13}
+Reverse: }esrever{galf
+Spaces: f l a g { s p a c e s }
+URL: %66%6C%61%67%7Burl%7D
+HTML: &#102;&#108;&#97;&#103;&#123;html&#125;
+Unicode: \u0066\u006c\u0061\u0067\u007bunicode\u007d
+
+[Two layers: hex then Base64]
+5a6d78685a33743064323966624746355a584a7a66513d3d

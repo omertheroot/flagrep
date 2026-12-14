@@ -1,4 +1,4 @@
-package main
+package search
 
 import (
 	"bytes"
@@ -30,7 +30,7 @@ type SectionInfo struct {
 
 // ParseELFHeader parses an ELF file header
 func ParseELFHeader(data []byte) (*FileHeader, error) {
-	if len(data) < 64 {
+	if len(data) < 52 || (data[4] == 2 && len(data) < 64) {
 		return nil, fmt.Errorf("file too small for ELF header")
 	}
 
@@ -89,7 +89,7 @@ func ParseELFHeader(data []byte) (*FileHeader, error) {
 	}
 
 	// Parse section headers (simplified)
-	if header.Bits == 64 && len(data) >= 64 {
+	if header.Bits == 64 {
 		var shoff uint64
 		var shnum, shentsize uint16
 
@@ -103,13 +103,13 @@ func ParseELFHeader(data []byte) (*FileHeader, error) {
 			shnum = binary.BigEndian.Uint16(data[60:62])
 		}
 
-		// Parse sections if we have enough data
-		if shoff > 0 && shoff < uint64(len(data)) && shnum > 0 && shnum < 100 {
-			for i := uint16(0); i < shnum && int(shoff)+int(shentsize) <= len(data); i++ {
+		if shnum > 0 && (shoff < 64 || shentsize < 64 || shoff > uint64(len(data)) ||
+			uint64(shnum)*uint64(shentsize) > uint64(len(data))-shoff) {
+			return nil, fmt.Errorf("invalid ELF section table")
+		}
+		if shnum < 100 {
+			for i := uint16(0); i < shnum; i++ {
 				offset := int(shoff) + int(i)*int(shentsize)
-				if offset+64 > len(data) {
-					break
-				}
 
 				var shSize, shAddr uint64
 				var shFlags uint64
@@ -156,8 +156,8 @@ func ParsePEHeader(data []byte) (*FileHeader, error) {
 	}
 
 	// Get PE header offset from DOS header
-	peOffset := binary.LittleEndian.Uint32(data[60:64])
-	if peOffset > uint32(len(data))-4 {
+	peOffset := int(binary.LittleEndian.Uint32(data[60:64]))
+	if peOffset < 64 || peOffset > len(data)-4 {
 		return nil, fmt.Errorf("invalid PE offset")
 	}
 
@@ -168,7 +168,7 @@ func ParsePEHeader(data []byte) (*FileHeader, error) {
 
 	// Machine type
 	coffOffset := peOffset + 4
-	if int(coffOffset)+20 > len(data) {
+	if coffOffset > len(data)-20 {
 		return nil, fmt.Errorf("truncated COFF header")
 	}
 
@@ -199,12 +199,12 @@ func ParsePEHeader(data []byte) (*FileHeader, error) {
 	optHeaderSize := binary.LittleEndian.Uint16(data[coffOffset+16 : coffOffset+18])
 
 	// Parse sections
-	sectionTableOffset := int(coffOffset) + 20 + int(optHeaderSize)
+	if int(optHeaderSize)+int(numSections)*40 > len(data)-coffOffset-20 {
+		return nil, fmt.Errorf("truncated PE optional header or section table")
+	}
+	sectionTableOffset := coffOffset + 20 + int(optHeaderSize)
 	for i := uint16(0); i < numSections && i < 50; i++ {
 		sectOffset := sectionTableOffset + int(i)*40
-		if sectOffset+40 > len(data) {
-			break
-		}
 
 		// Section name (8 bytes, null-padded)
 		nameBytes := data[sectOffset : sectOffset+8]
@@ -249,11 +249,17 @@ func ParseFileHeader(data []byte) (*FileHeader, error) {
 		bytes.Equal(data[:4], []byte{0xFE, 0xED, 0xFA, 0xCF}) ||
 		bytes.Equal(data[:4], []byte{0xCE, 0xFA, 0xED, 0xFE}) ||
 		bytes.Equal(data[:4], []byte{0xCF, 0xFA, 0xED, 0xFE}) {
-		return &FileHeader{
-			Type:         "Mach-O",
-			Architecture: "unknown",
-			Bits:         64,
-		}, nil
+		h := &FileHeader{Type: "Mach-O", Architecture: "unknown", Bits: 32, Endianness: "big"}
+		if data[0] != 0xFE {
+			h.Endianness = "little"
+		}
+		if data[0] == 0xCF || data[3] == 0xCF {
+			h.Bits = 64
+		}
+		if len(data) < 28 || (h.Bits == 64 && len(data) < 32) {
+			return nil, fmt.Errorf("truncated Mach-O header")
+		}
+		return h, nil
 	}
 
 	return nil, fmt.Errorf("unknown file format")
@@ -261,11 +267,14 @@ func ParseFileHeader(data []byte) (*FileHeader, error) {
 
 // FormatHeader creates a human-readable representation of the header
 func FormatHeader(h *FileHeader) string {
+	if h == nil {
+		return ""
+	}
 	var result bytes.Buffer
 
-	result.WriteString(fmt.Sprintf("Type:         %s\n", h.Type))
-	result.WriteString(fmt.Sprintf("Architecture: %s (%d-bit)\n", h.Architecture, h.Bits))
-	result.WriteString(fmt.Sprintf("Endianness:   %s\n", h.Endianness))
+	result.WriteString(fmt.Sprintf("Type:         %s\n", TerminalText(h.Type)))
+	result.WriteString(fmt.Sprintf("Architecture: %s (%d-bit)\n", TerminalText(h.Architecture), h.Bits))
+	result.WriteString(fmt.Sprintf("Endianness:   %s\n", TerminalText(h.Endianness)))
 
 	if len(h.Sections) > 0 {
 		result.WriteString(fmt.Sprintf("\nSections (%d):\n", len(h.Sections)))
@@ -281,7 +290,7 @@ func FormatHeader(h *FileHeader) string {
 				flags += "X"
 			}
 			result.WriteString(fmt.Sprintf("  %-12s 0x%08X %8d bytes [%s]\n",
-				s.Name, s.VirtualAddr, s.Size, flags))
+				TerminalText(s.Name), s.VirtualAddr, s.Size, flags))
 		}
 	}
 

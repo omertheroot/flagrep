@@ -1,6 +1,9 @@
-package main
+package search
 
-import "bytes"
+import (
+	"bytes"
+	"strings"
+)
 
 // MagicSignature defines a file type signature
 type MagicSignature struct {
@@ -16,6 +19,9 @@ var magicSignatures = []MagicSignature{
 	{Name: "MZ", Magic: []byte{'M', 'Z'}, Offset: 0}, // DOS/Windows PE
 	{Name: "MACH-O", Magic: []byte{0xFE, 0xED, 0xFA, 0xCE}, Offset: 0},
 	{Name: "MACH-O64", Magic: []byte{0xFE, 0xED, 0xFA, 0xCF}, Offset: 0},
+
+	{Name: "MACH-O", Magic: []byte{0xCE, 0xFA, 0xED, 0xFE}},
+	{Name: "MACH-O64", Magic: []byte{0xCF, 0xFA, 0xED, 0xFE}},
 
 	// Archives
 	{Name: "ZIP", Magic: []byte{'P', 'K', 0x03, 0x04}, Offset: 0},
@@ -60,6 +66,9 @@ func DetectMagic(data []byte) string {
 		if len(data) < sig.Offset+len(sig.Magic) {
 			continue
 		}
+		if sig.Name == "WEBP" && (len(data) < 12 || string(data[8:12]) != "WEBP") {
+			continue
+		}
 		if bytes.Equal(data[sig.Offset:sig.Offset+len(sig.Magic)], sig.Magic) {
 			return sig.Name
 		}
@@ -76,7 +85,7 @@ func MatchesMagicFilter(data []byte, filter []string) bool {
 
 	detected := DetectMagic(data)
 	for _, f := range filter {
-		if f == detected {
+		if strings.EqualFold(f, detected) {
 			return true
 		}
 	}

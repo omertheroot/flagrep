@@ -1,150 +1,201 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"runtime/pprof"
+	"slices"
 	"strings"
+
+	"github.com/omertheroot/flagrep/search"
+	"github.com/omertheroot/flagrep/tui"
 )
 
 var version = "1.1.0"
 
-func main() {
-	config, err := LoadConfig()
+func main() { os.Exit(run(os.Args[1:])) }
+
+func run(args []string) (status int) {
+	fail := func(err error) int { fmt.Fprintln(os.Stderr, "flagrep:", search.TerminalText(err.Error())); return 2 }
+	c, err := search.LoadConfig()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: Could not load config: %v\n", err)
+		fmt.Fprintln(os.Stderr, "Warning:", search.TerminalText(err.Error()))
 	}
-
-	recursive := flag.Bool("r", config.Recursive, "Recursively search directories")
-	ignoreCase := flag.Bool("i", config.IgnoreCase, "Ignore case")
-	workers := flag.Int("workers", config.Workers, "Concurrency limit")
-	depth := flag.Int("depth", config.Depth, "Decoder combination depth")
-	verbose := flag.Bool("v", config.Verbose, "Verbose output")
-
-	var afterContext, beforeContext int
-	flag.IntVar(&afterContext, "A", config.AfterContext, "Print NUM characters of trailing context")
-	flag.IntVar(&beforeContext, "B", config.BeforeContext, "Print NUM characters of leading context")
-	var context int
-	flag.IntVar(&context, "C", config.Context, "Print NUM characters of output context")
-
-	useRegex := flag.Bool("e", config.UseRegex, "Enable regex mode")
-	jsonOutput := flag.Bool("json", config.JSONOutput, "Enable JSON output")
-
-	defaultExclude := strings.Join(config.ExcludeDirs, ",")
-	excludeDirStr := flag.String("exclude-dir", defaultExclude, "Comma-separated list of directories to exclude")
-
-	entropyThreshold := flag.Float64("entropy-threshold", config.EntropyThreshold, "Only process content with entropy >= threshold (0 to disable)")
-
-	defaultMagic := strings.Join(config.MagicFilter, ",")
-	magicFilter := flag.String("magic", defaultMagic, "Comma-separated list of magic types to include (e.g., ELF,MZ,PDF)")
-
-	tuiMode := flag.Bool("tui", config.TUIMode, "Enable interactive TUI mode")
-	showVersion := flag.Bool("version", false, "Show version information")
-
-	cpuProfile := flag.String("cpuprofile", "", "Write CPU profile to file")
-	memProfile := flag.String("memprofile", "", "Write memory profile to file")
-
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: flagrep [options] PATTERN [FILE...] OR flagrep [options] PATTERN < stdin\n\n")
-		fmt.Fprintf(os.Stderr, "Options:\n")
-		flag.PrintDefaults()
-		fmt.Fprintf(os.Stderr, "\nConfig: loaded from ~/.flagrep.json (if present)\n")
+	flags := flag.NewFlagSet("flagrep", flag.ContinueOnError)
+	flags.BoolVar(&c.Recursive, "r", c.Recursive, "Recursively search directories")
+	flags.BoolVar(&c.IgnoreCase, "i", c.IgnoreCase, "Ignore case")
+	flags.IntVar(&c.Workers, "workers", c.Workers, "Concurrency limit (1-64)")
+	flags.IntVar(&c.Depth, "depth", c.Depth, "Decoder depth (0 for plain search)")
+	flags.BoolVar(&c.Strict, "strict", c.Strict, "Skip key guessing and restrict substitution chains")
+	flags.BoolVar(&c.Expand, "expand", c.Expand, "Show up to 256 bytes on each side of the match")
+	flags.BoolVar(&c.Verbose, "v", c.Verbose, "Verbose diagnostics")
+	flags.IntVar(&c.AfterContext, "A", c.AfterContext, "Bytes of trailing context")
+	flags.IntVar(&c.BeforeContext, "B", c.BeforeContext, "Bytes of leading context")
+	flags.IntVar(&c.Context, "C", c.Context, "Bytes of context on each side")
+	flags.BoolVar(&c.UseRegex, "e", c.UseRegex, "Enable Go regular expressions")
+	flags.BoolVar(&c.JSONOutput, "json", c.JSONOutput, "Emit one JSON object per match")
+	exclude := flags.String("exclude-dir", strings.Join(c.ExcludeDirs, ","), "Directory names to skip, separated by commas")
+	flags.Float64Var(&c.EntropyThreshold, "entropy-threshold", c.EntropyThreshold, "Minimum entropy (0-8)")
+	magic := flags.String("magic", strings.Join(c.MagicFilter, ","), "Comma-separated magic types (e.g. ELF,MZ,PDF)")
+	flags.BoolVar(&c.TUIMode, "tui", c.TUIMode, "Browse results interactively")
+	initConfig := flags.Bool("init-config", false, "Create a config file with all default settings")
+	showVersion := flags.Bool("version", false, "Show version information")
+	cpu := flags.String("cpuprofile", "", "Write CPU profile to file")
+	mem := flags.String("memprofile", "", "Write memory profile to file")
+	flags.Usage = func() { printUsage(flags) }
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
 	}
-
-	flag.Parse()
-
-	if *showVersion {
-		fmt.Printf("flagrep version %s\n", version)
-		os.Exit(0)
-	}
-
-	if *cpuProfile != "" {
-		f, err := os.Create(*cpuProfile)
+	if *initConfig {
+		if flags.NArg() > 1 || flags.NFlag() != 1 || (flags.NArg() == 1 && flags.Arg(0) == "") {
+			return fail(errors.New("usage: flagrep -init-config [PATH]"))
+		}
+		path, err := search.InitConfig(flags.Arg(0))
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "Could not create CPU profile: %v\n", err)
-			os.Exit(1)
+			return fail(err)
 		}
-		defer f.Close()
-		if err := pprof.StartCPUProfile(f); err != nil {
-			fmt.Fprintf(os.Stderr, "Could not start CPU profile: %v\n", err)
-			os.Exit(1)
-		}
-		defer pprof.StopCPUProfile()
+		fmt.Println("Created", search.TerminalText(path))
+		return 0
 	}
-
-	if *memProfile != "" {
-		defer func() {
-			f, err := os.Create(*memProfile)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "Could not create memory profile: %v\n", err)
-				return
+	if *showVersion {
+		fmt.Println("flagrep version", version)
+		return 0
+	}
+	if flags.NArg() == 0 {
+		flags.Usage()
+		return 2
+	}
+	set := make(map[string]bool)
+	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	if c.Context < 0 {
+		return fail(errors.New("context must be nonnegative"))
+	}
+	if set["C"] || c.Context != 0 {
+		if !set["A"] {
+			c.AfterContext = c.Context
+		}
+		if !set["B"] {
+			c.BeforeContext = c.Context
+		}
+	}
+	s := search.NewSearcher(flags.Args()[1:], flags.Arg(0), c.Recursive, !c.IgnoreCase, c.UseRegex, c.Workers, c.Depth, c.BeforeContext, c.AfterContext, c.Verbose, c.JSONOutput, splitList(*exclude), c.EntropyThreshold, splitList(strings.ToUpper(*magic)), c.TUIMode)
+	s.Strict = c.Strict
+	s.Expand = c.Expand
+	defaults := search.DefaultConfig()
+	s.ExplicitContext = set["A"] || set["B"] || set["C"] || c.BeforeContext != defaults.BeforeContext || c.AfterContext != defaults.AfterContext
+	if err := s.Validate(); err != nil {
+		return fail(err)
+	}
+	if *cpu != "" && *cpu == *mem {
+		return fail(errors.New("CPU and memory profiles need separate files"))
+	}
+	for _, path := range []string{*cpu, *mem} {
+		if path != "" {
+			if err := search.CheckRegularPath(path); err != nil {
+				return fail(err)
 			}
-			defer f.Close()
-			if err := pprof.WriteHeapProfile(f); err != nil {
-				fmt.Fprintf(os.Stderr, "Could not write memory profile: %v\n", err)
+		}
+	}
+	if *cpu != "" {
+		f, err := search.OpenProfile(*cpu, append(slices.Clip(s.Paths), *mem))
+		if err != nil {
+			return fail(err)
+		}
+		if err := pprof.StartCPUProfile(f); err != nil {
+			f.Close()
+			return fail(err)
+		}
+		defer func() {
+			pprof.StopCPUProfile()
+			if err := f.Close(); err != nil {
+				status = fail(err)
 			}
 		}()
 	}
-
-	args := flag.Args()
-	if len(args) < 1 {
-		flag.Usage()
-		os.Exit(1)
+	if *mem != "" {
+		defer func() {
+			f, err := search.OpenProfile(*mem, append(slices.Clip(s.Paths), *cpu))
+			if err == nil {
+				err = errors.Join(pprof.WriteHeapProfile(f), f.Close())
+			}
+			if err != nil {
+				status = fail(err)
+			}
+		}()
 	}
-
-	pattern := args[0]
-	paths := args[1:]
-
-	if context > 0 {
-		if afterContext == 0 {
-			afterContext = context
-		}
-		if beforeContext == 0 {
-			beforeContext = context
-		}
+	if c.Verbose {
+		fmt.Fprintf(os.Stderr, "Searching for %q (depth %d)\n", s.Pattern, s.Depth)
 	}
-	if afterContext == 0 && beforeContext == 0 && context == 0 && config.AfterContext == 0 && config.BeforeContext == 0 {
-		beforeContext = 10
-		afterContext = 30
+	if err := s.Run(); err != nil {
+		return fail(err)
 	}
-
-	caseSensitive := !*ignoreCase
-
-	var excludedDirs []string
-	if *excludeDirStr != "" {
-		excludedDirs = strings.Split(*excludeDirStr, ",")
-		for i := range excludedDirs {
-			excludedDirs[i] = strings.TrimSpace(excludedDirs[i])
+	if c.TUIMode {
+		ui := tui.New(s.MatchCollector.Matches)
+		ui.Pattern = s.Pattern
+		if err := ui.Run(); err != nil {
+			return fail(err)
 		}
 	}
+	if !s.Matched() {
+		return 1
+	}
+	return 0
+}
 
-	var magicTypes []string
-	if *magicFilter != "" {
-		magicTypes = strings.Split(*magicFilter, ",")
-		for i := range magicTypes {
-			magicTypes[i] = strings.TrimSpace(strings.ToUpper(magicTypes[i]))
+func printUsage(flags *flag.FlagSet) {
+	w := flags.Output()
+	fmt.Fprintln(w, "flagrep  ·  Search plain and encoded text")
+	fmt.Fprintln(w, "\nUsage: flagrep [options] PATTERN [FILE...]\n       flagrep -init-config [PATH]\n       Omit FILE or use - to read from stdin.")
+	const labelWidth = 26
+	group := func(title string, names ...string) {
+		fmt.Fprintf(w, "\n%s\n", title)
+		for _, name := range names {
+			f := flags.Lookup(name)
+			arg, usage := flag.UnquoteUsage(f)
+			label := "-" + name
+			if name == "init-config" {
+				label += " [PATH]"
+			}
+			switch arg {
+			case "int", "float":
+				label += " N"
+			case "string":
+				if name == "magic" || name == "exclude-dir" {
+					label += " LIST"
+				} else {
+					label += " FILE"
+				}
+			}
+			if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" {
+				value := "(default: " + search.TerminalText(f.DefValue) + ")"
+				if len(usage)+len(value) > 50 {
+					usage += "\n" + strings.Repeat(" ", labelWidth+3) + value
+				} else {
+					usage += " " + value
+				}
+			}
+			fmt.Fprintf(w, "  %-*s %s\n", labelWidth, label, usage)
 		}
 	}
+	group("Search", "r", "i", "e", "depth", "strict", "workers")
+	group("Filters", "exclude-dir", "magic", "entropy-threshold")
+	group("Results", "expand", "C", "B", "A", "json", "tui", "v")
+	group("Other", "init-config", "cpuprofile", "memprofile", "version")
+	fmt.Fprintf(w, "  %-*s Show this help\n", labelWidth, "-h")
+	fmt.Fprintln(w, "\nExample: flagrep -r -strict -expand 'flag{' ./samples")
+}
 
-	searcher := NewSearcher(paths, pattern, *recursive, caseSensitive, *useRegex, *workers, *depth, beforeContext, afterContext, *verbose, *jsonOutput, excludedDirs, *entropyThreshold, magicTypes, *tuiMode)
-
-	if *verbose {
-		fmt.Printf("Starting search for pattern %q (Recursive: %v, Depth: %d)\n", pattern, *recursive, *depth)
+func splitList(value string) []string {
+	var result []string
+	for item := range strings.SplitSeq(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			result = append(result, item)
+		}
 	}
-
-	if !*tuiMode {
-		fmt.Println("[INFO] Expect false positives")
-	}
-
-	err = searcher.Run()
-	if err != nil {
-		fmt.Printf("Error: %v\n", err)
-		os.Exit(1)
-	}
-
-	if *tuiMode && searcher.MatchCollector != nil {
-		tui := NewTUI(searcher.MatchCollector.Matches)
-		tui.Run()
-	}
+	return result
 }
