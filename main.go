@@ -4,11 +4,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"os"
 	"runtime/pprof"
 	"slices"
 	"strings"
 
+	"github.com/omertheroot/flagrep/decoders"
 	"github.com/omertheroot/flagrep/search"
 	"github.com/omertheroot/flagrep/tui"
 )
@@ -19,10 +21,7 @@ func main() { os.Exit(run(os.Args[1:])) }
 
 func run(args []string) (status int) {
 	fail := func(err error) int { fmt.Fprintln(os.Stderr, "flagrep:", search.TerminalText(err.Error())); return 2 }
-	c, err := search.LoadConfig()
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "Warning:", search.TerminalText(err.Error()))
-	}
+	c := search.DefaultConfig()
 	flags := flag.NewFlagSet("flagrep", flag.ContinueOnError)
 	flags.BoolVar(&c.Recursive, "r", c.Recursive, "Recursively search directories")
 	flags.BoolVar(&c.IgnoreCase, "i", c.IgnoreCase, "Ignore case")
@@ -36,10 +35,30 @@ func run(args []string) (status int) {
 	flags.IntVar(&c.Context, "C", c.Context, "Bytes of context on each side")
 	flags.BoolVar(&c.UseRegex, "e", c.UseRegex, "Enable Go regular expressions")
 	flags.BoolVar(&c.JSONOutput, "json", c.JSONOutput, "Emit one JSON object per match")
-	exclude := flags.String("exclude-dir", strings.Join(c.ExcludeDirs, ","), "Directory names to skip, separated by commas")
+	flags.BoolVar(&c.OnlyMatching, "o", c.OnlyMatching, "Print only matching text")
+	flags.BoolVar(&c.Count, "c", c.Count, "Count all matches per file, ignoring display limits")
+	flags.BoolVar(&c.FilesWithMatches, "l", c.FilesWithMatches, "Print names of files with matches")
+	flags.BoolVar(&c.Quiet, "q", c.Quiet, "Suppress match output; use exit status")
+	flags.BoolVar(&c.Stats, "stats", c.Stats, "Print search statistics to stderr")
+	flags.BoolVar(&c.Progress, "progress", c.Progress, "Show progress on interactive stderr")
+	flags.IntVar(&c.MaxMatches, "max-matches", c.MaxMatches, "Matches per variant (0 for unlimited)")
+	flags.IntVar(&c.MaxInputMiB, "max-input-mib", c.MaxInputMiB, "Buffered input limit in MiB (positive)")
+	listFlag := func(dest *[]string, name, usage string) {
+		flags.Func(name, usage, func(value string) error {
+			*dest = splitList(value)
+			return nil
+		})
+		flags.Lookup(name).DefValue = strings.Join(*dest, ",")
+	}
+	listFlag(&c.Include, "include", "Comma-separated file globs to include")
+	listFlag(&c.Exclude, "exclude", "Comma-separated file globs to exclude")
+	listFlag(&c.ExcludeDirs, "exclude-dir", "Directory names to skip, separated by commas")
 	flags.Float64Var(&c.EntropyThreshold, "entropy-threshold", c.EntropyThreshold, "Minimum entropy (0-8)")
-	magic := flags.String("magic", strings.Join(c.MagicFilter, ","), "Comma-separated magic types (e.g. ELF,MZ,PDF)")
+	listFlag(&c.MagicFilter, "magic", "Comma-separated magic types (e.g. ELF,MZ,PDF)")
 	flags.BoolVar(&c.TUIMode, "tui", c.TUIMode, "Browse results interactively")
+	configPath := flags.String("config", "", "Load this file instead of discovering a config")
+	checkConfig := flags.Bool("check-config", false, "Validate effective settings without searching")
+	listDecoders := flags.Bool("list-decoders", false, "List decoder names in sorted order")
 	initConfig := flags.Bool("init-config", false, "Create a config file with all default settings")
 	showVersion := flags.Bool("version", false, "Show version information")
 	cpu := flags.String("cpuprofile", "", "Write CPU profile to file")
@@ -66,16 +85,59 @@ func run(args []string) (status int) {
 		fmt.Println("flagrep version", version)
 		return 0
 	}
-	if flags.NArg() == 0 {
-		flags.Usage()
-		return 2
+	if *listDecoders {
+		if flags.NArg() != 0 || flags.NFlag() != 1 {
+			return fail(errors.New("usage: flagrep -list-decoders"))
+		}
+		for _, name := range slices.Sorted(maps.Keys(decoders.Default())) {
+			fmt.Println(name)
+		}
+		return 0
 	}
 	set := make(map[string]bool)
 	flags.Visit(func(f *flag.Flag) { set[f.Name] = true })
-	if c.Context < 0 {
+	path := *configPath
+	if set["config"] && path == "" {
+		return fail(errors.New("-config requires a file"))
+	}
+	pattern, paths := flags.Arg(0), flags.Args()
+	if *checkConfig {
+		if flags.NArg() > 1 || (flags.NArg() == 1 && (path != "" || flags.Arg(0) == "")) {
+			return fail(errors.New("usage: flagrep -check-config [FILE]"))
+		}
+		if flags.NArg() == 1 {
+			path = flags.Arg(0)
+		}
+		pattern, paths = "check", nil
+	} else if flags.NArg() == 0 {
+		flags.Usage()
+		return 2
+	} else {
+		paths = paths[1:]
+	}
+	if path == "" {
+		path = search.FindConfigFile()
+	}
+	if path != "" {
+		loaded, err := search.LoadConfigFile(path)
+		if err != nil {
+			if *checkConfig || set["config"] {
+				return fail(err)
+			}
+			fmt.Fprintln(os.Stderr, "Warning:", search.TerminalText(err.Error()))
+		} else {
+			// Keep flag bindings intact and replay explicit overrides, including false and zero.
+			*c = *loaded
+			if err := flags.Parse(args); err != nil {
+				return 2
+			}
+		}
+	}
+
+	if c.Context < -1 || (set["C"] && c.Context < 0) {
 		return fail(errors.New("context must be nonnegative"))
 	}
-	if set["C"] || c.Context != 0 {
+	if c.Context >= 0 {
 		if !set["A"] {
 			c.AfterContext = c.Context
 		}
@@ -83,13 +145,25 @@ func run(args []string) (status int) {
 			c.BeforeContext = c.Context
 		}
 	}
-	s := search.NewSearcher(flags.Args()[1:], flags.Arg(0), c.Recursive, !c.IgnoreCase, c.UseRegex, c.Workers, c.Depth, c.BeforeContext, c.AfterContext, c.Verbose, c.JSONOutput, splitList(*exclude), c.EntropyThreshold, splitList(strings.ToUpper(*magic)), c.TUIMode)
+	s := search.NewSearcher(paths, pattern, c.Recursive, !c.IgnoreCase, c.UseRegex, c.Workers, c.Depth, c.BeforeContext, c.AfterContext, c.Verbose, c.JSONOutput, c.ExcludeDirs, c.EntropyThreshold, splitList(strings.ToUpper(strings.Join(c.MagicFilter, ","))), c.TUIMode)
+	s.OnlyMatching, s.Count = c.OnlyMatching, c.Count
+	s.FilesWithMatches, s.Quiet = c.FilesWithMatches, c.Quiet
+	s.Include, s.Exclude = c.Include, c.Exclude
+	s.Stats, s.Progress = c.Stats, c.Progress
+	s.MaxMatches, s.MaxInputMiB = c.MaxMatches, c.MaxInputMiB
 	s.Strict = c.Strict
 	s.Expand = c.Expand
 	defaults := search.DefaultConfig()
-	s.ExplicitContext = set["A"] || set["B"] || set["C"] || c.BeforeContext != defaults.BeforeContext || c.AfterContext != defaults.AfterContext
+	s.ExplicitContext = set["A"] || set["B"] || c.Context >= 0 || c.BeforeContext != defaults.BeforeContext || c.AfterContext != defaults.AfterContext
 	if err := s.Validate(); err != nil {
 		return fail(err)
+	}
+	if *checkConfig {
+		if path == "" {
+			path = "built-in defaults"
+		}
+		fmt.Println("Config OK:", search.TerminalText(path))
+		return 0
 	}
 	if *cpu != "" && *cpu == *mem {
 		return fail(errors.New("CPU and memory profiles need separate files"))
@@ -150,7 +224,7 @@ func run(args []string) (status int) {
 func printUsage(flags *flag.FlagSet) {
 	w := flags.Output()
 	fmt.Fprintln(w, "flagrep  ·  Search plain and encoded text")
-	fmt.Fprintln(w, "\nUsage: flagrep [options] PATTERN [FILE...]\n       flagrep -init-config [PATH]\n       Omit FILE or use - to read from stdin.")
+	fmt.Fprintln(w, "\nUsage: flagrep [options] PATTERN [FILE...]\n       flagrep -init-config [PATH]\n       flagrep -check-config [FILE]\n       flagrep -list-decoders\n       Omit FILE or use - to read from stdin.")
 	const labelWidth = 26
 	group := func(title string, names ...string) {
 		fmt.Fprintf(w, "\n%s\n", title)
@@ -160,18 +234,18 @@ func printUsage(flags *flag.FlagSet) {
 			label := "-" + name
 			if name == "init-config" {
 				label += " [PATH]"
+			} else if name == "check-config" {
+				label += " [FILE]"
 			}
 			switch arg {
 			case "int", "float":
 				label += " N"
 			case "string":
-				if name == "magic" || name == "exclude-dir" {
-					label += " LIST"
-				} else {
-					label += " FILE"
-				}
+				label += " FILE"
+			case "value":
+				label += " LIST"
 			}
-			if f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" {
+			if name != "C" && f.DefValue != "" && f.DefValue != "false" && f.DefValue != "0" {
 				value := "(default: " + search.TerminalText(f.DefValue) + ")"
 				if len(usage)+len(value) > 50 {
 					usage += "\n" + strings.Repeat(" ", labelWidth+3) + value
@@ -182,10 +256,11 @@ func printUsage(flags *flag.FlagSet) {
 			fmt.Fprintf(w, "  %-*s %s\n", labelWidth, label, usage)
 		}
 	}
-	group("Search", "r", "i", "e", "depth", "strict", "workers")
-	group("Filters", "exclude-dir", "magic", "entropy-threshold")
-	group("Results", "expand", "C", "B", "A", "json", "tui", "v")
-	group("Other", "init-config", "cpuprofile", "memprofile", "version")
+	group("Search", "r", "i", "e", "depth", "strict", "workers", "max-input-mib", "max-matches")
+	group("Filters", "include", "exclude", "exclude-dir", "magic", "entropy-threshold")
+	group("Results", "o", "c", "l", "q", "expand", "C", "B", "A", "json", "tui", "v", "stats", "progress")
+	group("Configuration", "config", "check-config", "init-config")
+	group("Other", "list-decoders", "cpuprofile", "memprofile", "version")
 	fmt.Fprintf(w, "  %-*s Show this help\n", labelWidth, "-h")
 	fmt.Fprintln(w, "\nExample: flagrep -r -strict -expand 'flag{' ./samples")
 }

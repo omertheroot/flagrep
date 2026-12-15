@@ -2,7 +2,6 @@ package search
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"unicode/utf8"
 
 	"github.com/omertheroot/flagrep/decoders"
 )
@@ -29,6 +29,11 @@ const (
 var errBudget = errors.New("decoder search limit reached; results are incomplete")
 
 type Searcher struct {
+	OnlyMatching, Count, FilesWithMatches, Quiet bool
+	Include, Exclude                             []string
+	Stats, Progress                              bool
+	MaxMatches, MaxInputMiB                      int
+
 	Paths                       []string
 	Pattern                     string
 	Recursive, CaseSensitive    bool
@@ -46,11 +51,15 @@ type Searcher struct {
 	MagicTypes                  []string
 	TUIMode                     bool
 	MatchCollector              *MatchCollector
-	compileErr                  error
-	out                         io.Writer
-	color                       bool
-	matched                     atomic.Bool
-	outputMu                    sync.Mutex
+
+	literal      bool
+	continuation *regexp.Regexp
+	metrics      *metrics
+	compileErr   error
+	out          io.Writer
+	color        bool
+	matched      atomic.Bool
+	outputMu     sync.Mutex
 }
 
 func NewSearcher(paths []string, pattern string, recursive, caseSensitive, isRegex bool, concurrency, depth, contextBefore, contextAfter int, verbose, jsonOutput bool, excludedDirs []string, entropyThreshold float64, magicTypes []string, tuiMode bool) *Searcher {
@@ -65,10 +74,20 @@ func NewSearcher(paths []string, pattern string, recursive, caseSensitive, isReg
 	}
 	re, err := regexp.Compile(expr)
 	s := &Searcher{
+		literal:    !isRegex && caseSensitive && pattern != "" && !strings.ContainsRune(pattern, utf8.RuneError),
+		MaxMatches: 5, MaxInputMiB: maxInput >> 20,
 		Paths: paths, Pattern: pattern, Recursive: recursive, CaseSensitive: caseSensitive,
 		Concurrency: concurrency, Depth: depth, ContextBefore: contextBefore, ContextAfter: contextAfter,
 		Verbose: verbose, Decoders: decoders.ForSearch(re, pattern, !caseSensitive && !isRegex), Regexp: re, compileErr: err, ExcludedDirs: excludedDirs,
 		JsonOutput: jsonOutput, EntropyThreshold: entropyThreshold, MagicTypes: magicTypes, TUIMode: tuiMode, out: os.Stdout,
+	}
+	if !s.literal && err == nil {
+		// Preserve the preceding rune for line anchors and word boundaries when resuming a regexp.
+		s.continuation, s.compileErr = regexp.Compile("(?s:.)(?:" + expr + ")")
+		if s.compileErr != nil && strings.Contains(expr, `\Q`) {
+			// An unterminated quoted literal otherwise consumes the closing parenthesis.
+			s.continuation, s.compileErr = regexp.Compile(`(?s:.)(?:` + expr + `\E)`)
+		}
 	}
 	if tuiMode {
 		s.MatchCollector = NewMatchCollector()
@@ -91,8 +110,29 @@ func (s *Searcher) Validate() error {
 		return errors.New("depth and context must be nonnegative")
 	case math.IsNaN(s.EntropyThreshold) || s.EntropyThreshold < 0 || s.EntropyThreshold > 8:
 		return errors.New("entropy threshold must be between 0 and 8")
-	case s.TUIMode && s.JsonOutput:
-		return errors.New("-json and -tui cannot be combined")
+	case s.MaxMatches < 0:
+		return errors.New("max-matches must be nonnegative")
+	case s.MaxInputMiB < 1 || s.MaxInputMiB > math.MaxInt>>20:
+		return errors.New("invalid max-input-mib")
+	}
+	selected := false
+	for _, mode := range []bool{s.JsonOutput, s.TUIMode, s.OnlyMatching, s.Count, s.FilesWithMatches, s.Quiet} {
+		if selected && mode {
+			return errors.New("choose only one of -json, -tui, -o, -c, -l and -q")
+		}
+		selected = selected || mode
+	}
+	for _, patterns := range [][]string{s.Include, s.Exclude} {
+		for _, pattern := range patterns {
+			if _, err := filepath.Match(pattern, ""); err != nil || pattern == "" {
+				return fmt.Errorf("invalid file glob %q", pattern)
+			}
+		}
+	}
+	for _, name := range s.MagicTypes {
+		if !strings.EqualFold(name, "unknown") && !slices.ContainsFunc(magicSignatures, func(sig MagicSignature) bool { return strings.EqualFold(sig.Name, name) }) {
+			return fmt.Errorf("unknown magic type %q", name)
+		}
 	}
 	return nil
 }
@@ -104,9 +144,17 @@ func (s *Searcher) Run() error {
 		return err
 	}
 	s.matched.Store(false)
+	if s.Stats || s.Progress {
+		finish := s.startMetrics()
+		defer finish()
+	}
 	names := slices.Sorted(maps.Keys(s.Decoders))
 	if len(s.Paths) == 0 {
-		return s.scan(os.Stdin, "(stdin)", names, true, 0)
+		err := s.scan(os.Stdin, "(stdin)", names, true, 0)
+		if err != nil && s.metrics != nil {
+			s.metrics.errors.Add(1)
+		}
+		return err
 	}
 	var wg sync.WaitGroup
 	var first error
@@ -115,13 +163,16 @@ func (s *Searcher) Run() error {
 		if err == nil {
 			return
 		}
+		if s.metrics != nil {
+			s.metrics.errors.Add(1)
+		}
 		errMu.Lock()
 		defer errMu.Unlock()
 		if first == nil {
 			first = err
 			return
 		}
-		fmt.Fprintln(os.Stderr, "flagrep:", TerminalText(err.Error()))
+		s.diagnostic("flagrep: %s\n", TerminalText(err.Error()))
 	}
 	jobs := make(chan inputFile)
 	// Avoid multiplying large decoder frontiers by the worker count.
@@ -135,6 +186,9 @@ func (s *Searcher) Run() error {
 	}
 	stdinRead := false
 	for _, path := range s.Paths {
+		if s.Quiet && s.Matched() {
+			break
+		}
 		if path == "-" {
 			if !stdinRead {
 				large.Lock()
@@ -148,6 +202,10 @@ func (s *Searcher) Run() error {
 	}
 	close(jobs)
 	wg.Wait()
+	if s.Quiet && s.Matched() && first != nil {
+		s.diagnostic("flagrep: %s\n", TerminalText(first.Error()))
+		return nil
+	}
 	return first
 }
 
@@ -164,6 +222,9 @@ func (s *Searcher) walk(root string, jobs chan<- inputFile, report func(error)) 
 		return err
 	}
 	if info.Mode().IsRegular() {
+		if !s.allowed(filepath.Base(root)) {
+			return nil
+		}
 		f, err := os.OpenFile(root, readFlags, 0)
 		if err != nil {
 			return err
@@ -183,6 +244,9 @@ func (s *Searcher) walk(root string, jobs chan<- inputFile, report func(error)) 
 	}
 	defer dir.Close()
 	return fs.WalkDir(dir.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if s.Quiet && s.Matched() {
+			return fs.SkipAll
+		}
 		if err != nil {
 			report(err)
 			return nil
@@ -191,7 +255,7 @@ func (s *Searcher) walk(root string, jobs chan<- inputFile, report func(error)) 
 			if path != "." && (!s.Recursive || slices.Contains(s.ExcludedDirs, d.Name())) {
 				return filepath.SkipDir
 			}
-		} else if d.Type().IsRegular() {
+		} else if d.Type().IsRegular() && s.allowed(d.Name()) {
 			f, err := dir.OpenFile(filepath.FromSlash(path), readFlags, 0)
 			if err != nil {
 				report(fmt.Errorf("%s: %w", root, err))
@@ -213,14 +277,44 @@ func (s *Searcher) processFile(f inputFile, names []string, large *sync.Mutex) e
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("not a regular file: %s", path)
 	}
-	if info.Size() > 256<<10 || info.Size() == 0 {
+	if (info.Size() > 256<<10 || info.Size() == 0) && !s.canStream() {
 		large.Lock()
 		defer large.Unlock()
 	}
 	return s.scan(f.File, path, names, false, info.Size())
 }
 
-func (s *Searcher) scan(r io.Reader, path string, names []string, stdin bool, size int64) error {
+func (s *Searcher) allowed(name string) bool {
+	matches := func(glob string) bool { ok, _ := filepath.Match(glob, name); return ok }
+	if (len(s.Include) == 0 || slices.ContainsFunc(s.Include, matches)) && !slices.ContainsFunc(s.Exclude, matches) {
+		return true
+	}
+	if s.metrics != nil {
+		s.metrics.skipped.Add(1)
+	}
+	return false
+}
+
+func (s *Searcher) canStream() bool {
+	return s.Depth == 0 && s.literal && s.EntropyThreshold == 0 && max(len(s.Pattern), s.ContextBefore, s.ContextAfter) <= 1<<20
+}
+
+func (s *Searcher) scan(r io.Reader, path string, names []string, stdin bool, size int64) (err error) {
+	if s.Quiet && s.Matched() {
+		return nil
+	}
+	run := traversal{s: s, path: path, names: names, remaining: 256 << 20, steps: 100000}
+	defer func() {
+		if errors.Is(err, errStop) {
+			err = nil
+		}
+		if err == nil && s.Count && run.started {
+			err = s.record("%s:%d\n", TerminalText(path), run.total)
+		}
+	}()
+	if s.metrics != nil {
+		r = &meteredReader{r, s.metrics}
+	}
 	if len(s.MagicTypes) > 0 {
 		var header [512]byte
 		n, err := io.ReadFull(r, header[:])
@@ -228,43 +322,62 @@ func (s *Searcher) scan(r io.Reader, path string, names []string, stdin bool, si
 			return err
 		}
 		if s.Verbose {
-			fmt.Fprintf(os.Stderr, "%q: magic %s\n", path, DetectMagic(header[:n]))
+			s.diagnostic("%q: magic %s\n", path, DetectMagic(header[:n]))
 		}
 		if !MatchesMagicFilter(header[:n], s.MagicTypes) {
+			if s.metrics != nil {
+				s.metrics.skipped.Add(1)
+			}
 			return nil
 		}
 		r = io.MultiReader(strings.NewReader(string(header[:n])), r)
 	}
-	if size < 0 || size > maxInput {
-		return fmt.Errorf("%s: invalid input size (limit %d MiB)", path, maxInput>>20)
+	if s.canStream() && (size == 0 || size >= streamBufferSize) {
+		run.start()
+		return run.stream(r)
+	}
+	limit := int64(s.MaxInputMiB) << 20
+	if size < 0 || size > limit {
+		return fmt.Errorf("%s: invalid input size (limit %d MiB)", path, s.MaxInputMiB)
 	}
 	var buf strings.Builder
-	buf.Grow(int(size))
+	buf.Grow(int(min(size, maxInput)))
 	scratch := readBuffers.Get().(*[32768]byte)
-	_, err := io.CopyBuffer(&buf, io.LimitReader(r, maxInput+1), scratch[:])
+	_, err = io.CopyBuffer(&buf, io.LimitReader(r, limit+1), scratch[:])
 	readBuffers.Put(scratch)
 	if err != nil {
 		return err
 	}
-	if buf.Len() > maxInput {
-		return fmt.Errorf("%s: input exceeds %d MiB", path, maxInput>>20)
+	if int64(buf.Len()) > limit {
+		return fmt.Errorf("%s: input exceeds %d MiB", path, s.MaxInputMiB)
 	}
 	text := buf.String()
 	if s.EntropyThreshold > 0 {
 		entropy := CalculateEntropyString(text)
 		if s.Verbose {
-			fmt.Fprintf(os.Stderr, "%q: entropy %.2f\n", path, entropy)
+			s.diagnostic("%q: entropy %.2f\n", path, entropy)
 		}
 		if entropy < s.EntropyThreshold {
+			if s.metrics != nil {
+				s.metrics.skipped.Add(1)
+			}
 			return nil
 		}
 	}
-	run := traversal{s: s, path: path, names: names, remaining: 256 << 20, steps: 100000}
+	run.start()
 	if err := run.search(text); err != nil {
 		return fmt.Errorf("%s: %w", path, err)
 	}
 	if stdin && s.Depth > 0 && strings.Contains(text, "\n") {
 		run.line = true
+		// The line pass has no whole-file coordinates (reversal can reorder lines).
+		for key, count := range run.reported {
+			if key.line != 0 {
+				delete(run.reported, key)
+				key.line = 0
+				run.reported[key] += count
+			}
+		}
 		run.whole, run.reported = run.reported, nil
 		for raw := range strings.SplitSeq(text, "\n") {
 			line := strings.TrimSpace(raw)
@@ -289,29 +402,9 @@ type traversal struct {
 	path             string
 	names            []string
 	remaining, steps int
-	line             bool
+	line, started    bool
+	total, shown     int
 	whole, reported  map[matchKey]int
-}
-
-// A decoder can change unrelated lines and shift offsets. Compare the match
-// and nearby text on its own line, independently of the display context.
-type matchKey struct {
-	match, before, after [32]byte
-}
-
-func fingerprint(content string, a, b int) matchKey {
-	const radius = 128
-	before := content[max(0, a-radius):a]
-	after := content[b:min(len(content), b+radius)]
-	before = before[strings.LastIndexAny(before, "\r\n")+1:]
-	if i := strings.IndexAny(after, "\r\n"); i >= 0 {
-		after = after[:i]
-	}
-	return matchKey{
-		match:  sha256.Sum256([]byte(content[a:b])),
-		before: sha256.Sum256([]byte(strings.ReplaceAll(before, " ", ""))),
-		after:  sha256.Sum256([]byte(strings.ReplaceAll(after, " ", ""))),
-	}
 }
 
 func (t *traversal) search(input string) error {
@@ -344,6 +437,9 @@ func (t *traversal) search(input string) error {
 			return errBudget
 		}
 		for _, name := range t.names {
+			if s.Quiet && s.Matched() {
+				return errStop
+			}
 			if s.Strict && (name == "xor_bruteforce" || name == "caesar") {
 				continue
 			}
@@ -369,10 +465,10 @@ func (t *traversal) search(input string) error {
 				}
 			}
 			if expand {
-				queued += len(decoded)
-				if queued > limit {
+				if len(decoded) > limit-queued {
 					return errBudget
 				}
+				queued += len(decoded)
 				queue = append(queue, searchState{decoded, chain})
 			}
 		}
@@ -380,72 +476,11 @@ func (t *traversal) search(input string) error {
 	return nil
 }
 
-func (t *traversal) emit(content string, chain []string) error {
-	s := t.s
-	const maxMatches = 5
-	matches := s.Regexp.FindAllStringIndex(content, maxMatches+1)
-	if len(matches) == 0 {
-		return nil
-	}
-	if s.Depth > 0 {
-		if t.reported == nil {
-			t.reported = make(map[matchKey]int)
-		}
-		// Keep separate occurrences in one version, but only report additional
-		// occurrences when a later decoding chain finds more of the same hit.
-		counts := make(map[matchKey]int)
-		fresh := matches[:0]
-		for _, loc := range matches {
-			key := fingerprint(content, loc[0], loc[1])
-			counts[key]++
-			if counts[key] <= t.reported[key] {
-				continue
-			}
-			t.reported[key] = counts[key]
-			if t.whole[key] > 0 {
-				t.whole[key]--
-				continue
-			}
-			fresh = append(fresh, loc)
-		}
-		matches = fresh
-		if len(matches) == 0 {
-			return nil
-		}
-	}
+var errStop = errors.New("search complete")
 
-	s.matched.Store(true)
-	s.outputMu.Lock()
-	defer s.outputMu.Unlock()
-	for i, loc := range matches {
-		if i == maxMatches {
-			if !s.JsonOutput && !s.TUIMode {
-				_, err := fmt.Fprintf(s.out, "%s  additional matches omitted\n", s.matchHeader(t.path, chain, -1))
-				return err
-			}
-			break
-		}
-		a, b := loc[0], loc[1]
-		start, end := a-min(a, s.ContextBefore), b+min(len(content)-b, s.ContextAfter)
-		if s.Expand || s.TUIMode {
-			const radius = 256
-			left, right := min(start, max(0, a-radius)), max(end, min(len(content), b+radius))
-			if s.TUIMode {
-				if !s.MatchCollector.addWindow(t.path, chain, content[a:b], content[left:right], a, start-left, end-left, a-left) {
-					return errors.New("TUI result limit reached")
-				}
-				continue
-			}
-			start, end = left, right
-		}
-		if s.JsonOutput {
-			m := Match{File: t.path, Decoders: chain, Match: content[a:b], Context: content[start:end], Offset: a}
-			if err := json.NewEncoder(s.out).Encode(m); err != nil {
-				return err
-			}
-		} else if err := s.printResult(t.path, chain, content, start, a, b, end); err != nil {
-			return err
-		}
+func (t *traversal) start() {
+	t.started = true
+	if t.s.metrics != nil {
+		t.s.metrics.files.Add(1)
 	}
-	return nil
 }

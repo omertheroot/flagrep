@@ -1,6 +1,7 @@
 package search
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,7 +19,7 @@ type Config struct {
 	Strict           bool     `json:"strict"`
 	Expand           bool     `json:"expand"`
 	Verbose          bool     `json:"verbose"`
-	Context          int      `json:"context"`
+	Context          int      `json:"context"` // -1 keeps the separate before/after settings.
 	BeforeContext    int      `json:"before_context"`
 	AfterContext     int      `json:"after_context"`
 	UseRegex         bool     `json:"use_regex"`
@@ -27,6 +28,16 @@ type Config struct {
 	EntropyThreshold float64  `json:"entropy_threshold"`
 	MagicFilter      []string `json:"magic_filter"`
 	TUIMode          bool     `json:"tui_mode"`
+	OnlyMatching     bool     `json:"only_matching"`
+	Count            bool     `json:"count"`
+	FilesWithMatches bool     `json:"files_with_matches"`
+	Quiet            bool     `json:"quiet"`
+	Include          []string `json:"include"`
+	Exclude          []string `json:"exclude"`
+	Stats            bool     `json:"stats"`
+	Progress         bool     `json:"progress"`
+	MaxMatches       int      `json:"max_matches"`
+	MaxInputMiB      int      `json:"max_input_mib"`
 }
 
 // DefaultConfig returns the default configuration
@@ -35,6 +46,11 @@ func DefaultConfig() *Config {
 		Recursive:        false,
 		Workers:          10,
 		Depth:            2,
+		Context:          -1,
+		Include:          []string{},
+		Exclude:          []string{},
+		MaxMatches:       5,
+		MaxInputMiB:      32,
 		BeforeContext:    10,
 		AfterContext:     30,
 		ExcludeDirs:      []string{".git", "node_modules", "__pycache__", ".venv", "venv"},
@@ -45,12 +61,16 @@ func DefaultConfig() *Config {
 
 // LoadConfig loads the configuration from standard locations
 func LoadConfig() (*Config, error) {
-	config := DefaultConfig()
-
 	path := FindConfigFile()
 	if path == "" {
-		return config, nil
+		return DefaultConfig(), nil
 	}
+	return LoadConfigFile(path)
+}
+
+// LoadConfigFile loads one file over the built-in defaults without discovery.
+func LoadConfigFile(path string) (*Config, error) {
+	config := DefaultConfig()
 
 	info, err := os.Stat(path)
 	if err != nil {
@@ -72,14 +92,36 @@ func LoadConfig() (*Config, error) {
 	if len(data) > limit {
 		return config, fmt.Errorf("%s exceeds 1 MiB", path)
 	}
-	if err := json.Unmarshal(data, &config); err != nil {
-		return DefaultConfig(), fmt.Errorf("could not decode config file: %w", err)
+	if err := decodeConfig(data, config); err != nil {
+		return DefaultConfig(), fmt.Errorf("could not decode config file %s: %w", path, err)
 	}
-	if config == nil {
-		return DefaultConfig(), fmt.Errorf("expected an object in %s", path)
+	return config, nil
+}
+
+func decodeConfig(data []byte, config *Config) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(config); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return errors.New("unexpected trailing data after config")
 	}
 
-	return config, nil
+	// encoding/json silently accepts null for scalars and string slice elements.
+	tokens := json.NewDecoder(bytes.NewReader(data))
+	for {
+		token, err := tokens.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if token == nil {
+			return fmt.Errorf("null is not allowed at byte %d", tokens.InputOffset())
+		}
+	}
 }
 
 func defaultConfigPath(home string) string {

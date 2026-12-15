@@ -200,3 +200,64 @@ func BenchmarkSearch(b *testing.B) {
 		}
 	}
 }
+
+func TestDedupBeforeLimit(t *testing.T) {
+	for _, stdin := range []bool{false, true} {
+		for _, tc := range []struct {
+			input, pattern string
+			want           []string
+		}{
+			{"flag{one} SGVsbG8=", `flag\{[^}]+\}`, []string{"flag{one}"}},
+			{"SGVsbG8= flag{one} SGVsbG8=", `flag\{[^}]+\}`, []string{"flag{one}"}},
+			{"SGVsbG8=\n48656c6c6f\n", "Hello", []string{"Hello", "Hello"}},
+			{"SGVsbG8= 48656c6c6f", "Hello", []string{"Hello", "Hello"}},
+			{"SGVsbG8= Hello", "Hello", []string{"Hello", "Hello"}},
+			{"flag{plain0}\nflag{plain1}\nflag{plain2}\nflag{plain3}\nflag{plain4}\nflag{plain5}\nZmxhZ3tlbmNvZGVkfQ==", `flag\{[a-z0-9]+\}`, []string{"flag{plain0}", "flag{plain1}", "flag{plain2}", "flag{plain3}", "flag{plain4}", "flag{encoded}"}},
+		} {
+			s := NewSearcher(nil, tc.pattern, false, true, true, 1, 1, 0, 0, false, false, nil, 0, nil, true)
+			if err := s.scan(strings.NewReader(tc.input), "input", []string{"base64", "hex_without_spaces"}, stdin, 0); err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, m := range s.MatchCollector.Matches {
+				got = append(got, m.Match)
+			}
+			if tc.input == "SGVsbG8= Hello" && len(got) == 2 && s.MatchCollector.Matches[1].Offset != 0 {
+				t.Errorf("wrong decoded occurrence: %+v", s.MatchCollector.Matches[1])
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("stdin=%t %q: %q, want %q", stdin, tc.input, got, tc.want)
+			}
+		}
+	}
+}
+
+func FuzzMatchIteration(f *testing.F) {
+	for _, pattern := range []string{`^|$`, `\b`, `\B`, `\A|.`, `a*`, `.*?`, `a|é`, `\Qabc`, `(?:^a|b)+`, `[^ ]+`} {
+		f.Add(pattern, "aé abc\na a\xffabc")
+	}
+	f.Fuzz(func(t *testing.T, pattern, input string) {
+		if len(input) > 4096 || len(pattern) > 128 {
+			return
+		}
+		s := NewSearcher(nil, pattern, false, true, true, 1, 0, 0, 0, false, false, nil, 0, nil, false)
+		if s.Regexp == nil {
+			return
+		}
+		if err := s.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		want := s.Regexp.FindAllStringIndex(input, -1)
+		i := 0
+		err := s.eachMatch(input, func(a, b int) error {
+			if i >= len(want) || a != want[i][0] || b != want[i][1] {
+				t.Fatalf("match %d: %d:%d, expected %v", i, a, b, want)
+			}
+			i++
+			return nil
+		})
+		if err != nil || i != len(want) {
+			t.Fatalf("got %d matches, want %d: %v", i, len(want), err)
+		}
+	})
+}

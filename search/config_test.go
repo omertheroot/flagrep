@@ -54,6 +54,43 @@ func TestInitConfig(t *testing.T) {
 	}
 }
 
+func TestLoadConfigFileStrict(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "custom.json")
+	for _, raw := range []string{
+		``, `null`, `[]`, `{} {}`, `{} garbage`, `{"workers":1,"typo":true}`,
+		`{"workers":null}`, `{"include":null}`, `{"exclude":[null]}`, `{"depth":"0"}`,
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := LoadConfigFile(path); err == nil || !reflect.DeepEqual(c, DefaultConfig()) {
+			t.Errorf("%q: expected error and clean defaults, got %+v, %v", raw, c, err)
+		}
+	}
+}
+
+func TestConfigSettings(t *testing.T) {
+	path, err := InitConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := LoadConfigFile(path)
+	if err != nil || c.Context != -1 || c.BeforeContext != 10 || c.AfterContext != 30 || c.MaxMatches != 5 || c.MaxInputMiB != 32 {
+		t.Fatalf("generated defaults: %+v, %v", c, err)
+	}
+	const raw = `{"context":0,"only_matching":true,"count":true,"files_with_matches":true,
+		"quiet":true,"stats":true,"progress":true,"include":["*.go","*.txt"],"exclude":["test*"],
+		"max_matches":0,"max_input_mib":1}`
+	if err := os.WriteFile(path, []byte(raw+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	c, err = LoadConfigFile(path)
+	if err != nil || c.Context != 0 || !c.OnlyMatching || !c.Count || !c.FilesWithMatches || !c.Quiet || !c.Stats || !c.Progress ||
+		!reflect.DeepEqual(c.Include, []string{"*.go", "*.txt"}) || !reflect.DeepEqual(c.Exclude, []string{"test*"}) || c.MaxMatches != 0 || c.MaxInputMiB != 1 {
+		t.Fatalf("custom settings: %+v, %v", c, err)
+	}
+}
+
 func TestConfigPrecedence(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)

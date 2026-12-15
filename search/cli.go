@@ -26,8 +26,8 @@ func (s *Searcher) matchHeader(path string, chain []string, offset int) string {
 	return location + "  " + s.style("35", "["+label+"]")
 }
 
-func (s *Searcher) printResult(path string, chain []string, content string, start, a, b, end int) error {
-	header := s.matchHeader(path, chain, a)
+func (s *Searcher) printResult(path string, chain []string, content string, start, a, b, end, offset int) error {
+	header := s.matchHeader(path, chain, offset)
 	before, after := content[start:a], content[b:end]
 	match := s.style("1;33", TerminalText(content[a:b]))
 	if !s.Expand && !s.ExplicitContext {

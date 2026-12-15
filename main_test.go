@@ -4,17 +4,24 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/omertheroot/flagrep/decoders"
 	"github.com/omertheroot/flagrep/search"
 )
 
 func cli(t *testing.T, input string, args ...string) (int, string, string) {
 	t.Helper()
-	dir := t.TempDir()
+	return cliInDir(t, t.TempDir(), input, args...)
+}
+
+func cliInDir(t *testing.T, dir, input string, args ...string) (int, string, string) {
+	t.Helper()
 	t.Chdir(dir)
 	t.Setenv("HOME", dir)
 	t.Setenv("USERPROFILE", dir)
@@ -190,6 +197,98 @@ func TestInitConfigCLI(t *testing.T) {
 	}
 }
 
+func configFile(t *testing.T, raw string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "custom config.json")
+	if err := os.WriteFile(path, []byte(raw), 0600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestCLIConfigContext(t *testing.T) {
+	path := configFile(t, `{"context":0,"depth":0,"json_output":true,"ignore_case":true}`)
+	generated, err := search.InitConfig(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-config", path, "needle"}, "NEEDLE"},
+		{[]string{"-A", "1", "-config=" + path, "needle"}, "NEEDLEd"},
+		{[]string{"-config", path, "-C", "2", "-B", "0", "needle"}, "NEEDLEde"},
+		{[]string{"-config", generated, "-depth", "0", "-json", "NEEDLE"}, "abcNEEDLEdef"},
+	} {
+		code, out, diag := cli(t, "abcNEEDLEdef", tc.args...)
+		var m search.Match
+		if code != 0 || diag != "" || json.Unmarshal([]byte(out), &m) != nil || m.Context != tc.want {
+			t.Errorf("%v: %d %q %q", tc.args, code, out, diag)
+		}
+	}
+}
+
+func TestCLICheckConfig(t *testing.T) {
+	bad := configFile(t, `{"workers":0,"include":["["]}`)
+	unknown := configFile(t, `{"typo":true}`)
+	good := configFile(t, `{"context":-1,"max_matches":0}`)
+	for _, args := range [][]string{
+		{"-check-config"}, {"-check-config", good}, {"-config", good, "-check-config"},
+		{"-workers", "1", "-include", "*.go, *.txt", "-check-config", bad},
+	} {
+		if code, out, diag := cli(t, "", args...); code != 0 || out == "" || diag != "" {
+			t.Errorf("%v: %d %q %q", args, code, out, diag)
+		}
+	}
+	for _, args := range [][]string{
+		{"-check-config", bad}, {"-check-config", unknown}, {"-config", unknown, "x"},
+		{"-config", "missing", "x"}, {"-check-config", good, good}, {"-config", good, "-check-config", good},
+		{"-check-config", "-max-matches", "-1"}, {"-check-config", "-max-input-mib", "0"},
+		{"-check-config", "-include", "*.txt,["}, {"-check-config", "-exclude", "["},
+		{"-check-config", "-o", "-c"}, {"-check-config", "-c", "-l"},
+	} {
+		if code, out, diag := cli(t, "x", args...); code != 2 || out != "" || diag == "" {
+			t.Errorf("%v: %d %q %q", args, code, out, diag)
+		}
+	}
+}
+
+func TestCLIConfigDiscovery(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".flagreprc"), []byte(`{"workers":0}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, diag := cliInDir(t, dir, "", "-check-config"); code != 2 || out != "" || diag == "" {
+		t.Fatalf("discovery: %d %q %q", code, out, diag)
+	}
+	path := configFile(t, `{"depth":0,"include":["["],"exclude":["["],"quiet":true}`)
+	if err := os.WriteFile(filepath.Join(dir, "sample.go"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, diag := cliInDir(t, dir, "", "-config", path, "-include", "*.txt,*.go", "-exclude=", "x", "sample.go"); code != 0 || diag != "" || out != "" {
+		t.Fatalf("explicit config: %d %q %q", code, out, diag)
+	}
+}
+
+func TestCLIConfigOverrides(t *testing.T) {
+	path := configFile(t, `{"depth":0,"quiet":true,"max_matches":1,"json_output":true}`)
+	if code, out, diag := cli(t, "x x x x x x", "-config", path, "-q=false", "-max-matches", "0", "x"); code != 0 || strings.Count(out, "\n") != 6 || diag != "" {
+		t.Fatalf("overrides: %d %q %q", code, out, diag)
+	}
+	if code, out, diag := cli(t, "x", "-depth", "0", "-q", "x"); code != 0 || out != "" || diag != "" {
+		t.Fatalf("quiet: %d %q %q", code, out, diag)
+	}
+}
+
+func TestCLIListDecoders(t *testing.T) {
+	code, out, diag := cli(t, "", "-list-decoders")
+	want := strings.Join(slices.Sorted(maps.Keys(decoders.Default())), "\n") + "\n"
+	if code != 0 || out != want || diag != "" {
+		t.Fatalf("%d %q %q", code, out, diag)
+	}
+}
+
 func TestInvalidConfigIsAtomic(t *testing.T) {
 	t.Chdir(t.TempDir())
 	home := t.TempDir()
@@ -202,6 +301,68 @@ func TestInvalidConfigIsAtomic(t *testing.T) {
 		cfg, err := search.LoadConfig()
 		if err == nil || cfg.Recursive || cfg.Workers != search.DefaultConfig().Workers {
 			t.Fatalf("%+v %v", cfg, err)
+		}
+	}
+}
+
+func TestGrepModes(t *testing.T) {
+	for _, tc := range []struct {
+		flags  []string
+		want   string
+		status int
+	}{
+		{[]string{"-c", "-max-matches", "1", "x"}, "(stdin):7\n", 0},
+		{[]string{"-c", "z"}, "(stdin):0\n", 1},
+		{[]string{"-o", "-max-matches", "2", "x"}, "x\nx\n", 0},
+		{[]string{"-o", "-max-matches", "0", "x"}, strings.Repeat("x\n", 7), 0},
+		{[]string{"-q", "x"}, "", 0}, {[]string{"-q", "z"}, "", 1},
+		{[]string{"-l", "x"}, "(stdin)\n", 0},
+	} {
+		code, out, diag := cli(t, "xxxxxxx", append([]string{"-depth", "0"}, tc.flags...)...)
+		if code != tc.status || out != tc.want || diag != "" {
+			t.Errorf("%v: %d %q %q", tc.flags, code, out, diag)
+		}
+	}
+}
+
+func TestGlobStats(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"a.txt", "b.log", "skip.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("hit hit"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code, out, diag := cliInDir(t, dir, "", "-depth", "0", "-include", "*.txt,*.go", "-exclude", "skip*", "-stats", "-progress", "-l", "hit", "a.txt", "b.log", "skip.txt")
+	if code != 0 || out != "a.txt\n" || !strings.HasPrefix(diag, "files=1 skipped=2 bytes=7 matches=1 duplicates=0 errors=0 elapsed=") || strings.Contains(diag, "\x1b") {
+		t.Fatalf("%d %q %q", code, out, diag)
+	}
+	code, out, diag = cliInDir(t, dir, "", "-depth", "0", "-include", "*.txt", "-exclude", "skip*", "-l", "hit", ".")
+	if code != 0 || out != "a.txt\n" || diag != "" {
+		t.Fatalf("%d %q %q", code, out, diag)
+	}
+}
+
+func TestBufferedLimitAndStream(t *testing.T) {
+	text := strings.Repeat("a", 1<<20) + "hit"
+	code, out, diag := cli(t, text, "-max-input-mib", "1", "-depth", "0", "-json", "hit")
+	var m search.Match
+	if code != 0 || diag != "" || json.Unmarshal([]byte(out), &m) != nil || m.Offset != 1<<20 {
+		t.Fatalf("%d %q %q", code, out, diag)
+	}
+	code, out, diag = cli(t, text, "-max-input-mib", "1", "-depth", "0", "-e", "hit")
+	if code != 2 || out != "" || !strings.Contains(diag, "exceeds 1 MiB") {
+		t.Fatalf("%d %q %q", code, out, diag)
+	}
+}
+
+func TestQuietWithReadError(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  int
+	}{{"hit", 0}, {"miss", 2}} {
+		code, out, diag := cli(t, tc.input, "-depth", "0", "-q", "-stats", "hit", "missing", "-")
+		if code != tc.want || out != "" || !strings.Contains(diag, "errors=1") || !strings.Contains(diag, "missing") {
+			t.Fatalf("%d %q %q", code, out, diag)
 		}
 	}
 }
