@@ -1,4 +1,4 @@
-package main
+package search
 
 import (
 	"crypto/md5"
@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -32,35 +33,17 @@ func ExtractStrings(data []byte, minLen int) []ExtractedString {
 	}
 
 	var results []ExtractedString
-	var current strings.Builder
-	startOffset := 0
-
-	for i, b := range data {
-		// Printable ASCII range (32-126) plus common whitespace
-		if (b >= 32 && b <= 126) || b == '\t' {
-			if current.Len() == 0 {
-				startOffset = i
-			}
-			current.WriteByte(b)
-		} else {
-			if current.Len() >= minLen {
-				results = append(results, ExtractedString{
-					Value:  current.String(),
-					Offset: startOffset,
-					Length: current.Len(),
-				})
-			}
-			current.Reset()
+	for i := 0; i < len(data); {
+		start := i
+		for i < len(data) && ((data[i] >= 32 && data[i] <= 126) || data[i] == '\t') {
+			i++
 		}
-	}
-
-	// Don't forget trailing string
-	if current.Len() >= minLen {
-		results = append(results, ExtractedString{
-			Value:  current.String(),
-			Offset: startOffset,
-			Length: current.Len(),
-		})
+		if i-start >= minLen {
+			results = append(results, ExtractedString{Value: string(data[start:i]), Offset: start, Length: i - start})
+		}
+		if i < len(data) {
+			i++
+		}
 	}
 
 	return results
@@ -73,34 +56,22 @@ func ExtractUnicodeStrings(data []byte, minLen int) []ExtractedString {
 	}
 
 	var results []ExtractedString
-	var current strings.Builder
-	startOffset := 0
-
-	for i := 0; i < len(data)-1; i += 2 {
-		// UTF-16 LE: low byte first, high byte should be 0 for ASCII
-		if data[i+1] == 0 && data[i] >= 32 && data[i] <= 126 {
-			if current.Len() == 0 {
-				startOffset = i
-			}
-			current.WriteByte(data[i])
-		} else {
-			if current.Len() >= minLen {
-				results = append(results, ExtractedString{
-					Value:  current.String(),
-					Offset: startOffset,
-					Length: current.Len(),
-				})
-			}
-			current.Reset()
+	for i := 0; i < len(data)-1; {
+		start := i
+		for i < len(data)-1 && data[i+1] == 0 && data[i] >= 32 && data[i] <= 126 {
+			i += 2
 		}
-	}
-
-	if current.Len() >= minLen {
-		results = append(results, ExtractedString{
-			Value:  current.String(),
-			Offset: startOffset,
-			Length: current.Len(),
-		})
+		if n := (i - start) / 2; n >= minLen {
+			var text strings.Builder
+			text.Grow(n)
+			for j := start; j < i; j += 2 {
+				text.WriteByte(data[j])
+			}
+			results = append(results, ExtractedString{Value: text.String(), Offset: start, Length: n})
+		}
+		if i < len(data) {
+			i++
+		}
 	}
 
 	return results
@@ -114,7 +85,15 @@ type FileHashes struct {
 
 // CalculateHashes computes MD5 and SHA256 hashes for a file
 func CalculateHashes(path string) (*FileHashes, error) {
-	file, err := os.Open(path)
+	// Opening a FIFO can block before we can inspect the descriptor.
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %q", path)
+	}
+	file, err := os.OpenFile(path, readFlags, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -158,11 +137,8 @@ func CalculateEntropyHeatmap(data []byte, chunkSize int) []EntropyChunk {
 	}
 
 	var chunks []EntropyChunk
-	for offset := 0; offset < len(data); offset += chunkSize {
-		end := offset + chunkSize
-		if end > len(data) {
-			end = len(data)
-		}
+	for offset := 0; offset < len(data); {
+		end := offset + min(chunkSize, len(data)-offset)
 
 		chunk := data[offset:end]
 		entropy := CalculateEntropy(chunk)
@@ -172,6 +148,7 @@ func CalculateEntropyHeatmap(data []byte, chunkSize int) []EntropyChunk {
 			Size:    len(chunk),
 			Entropy: entropy,
 		})
+		offset = end
 	}
 
 	return chunks
@@ -193,7 +170,7 @@ func FindHighEntropyRegions(data []byte, threshold float64, chunkSize int) []Ent
 
 // RenderEntropyHeatmap creates an ASCII visualization of entropy
 func RenderEntropyHeatmap(data []byte, width int) string {
-	if width < 10 {
+	if width < 10 || width > 65535 {
 		width = 80
 	}
 
@@ -212,7 +189,7 @@ func RenderEntropyHeatmap(data []byte, width int) string {
 
 	for _, chunk := range heatmap {
 		// Map entropy 0-8 to characters
-		level := int(chunk.Entropy * 8 / 8)
+		level := int(chunk.Entropy)
 		chars := []rune{'░', '▒', '▓', '█'}
 		idx := level / 2
 		if idx > 3 {
@@ -250,10 +227,40 @@ type YaraMatch struct {
 	Matches map[string][]int // String ID -> offsets
 }
 
+func requiredMatches(rule *YaraRule) int {
+	if rule == nil || len(rule.Strings) == 0 {
+		return 0
+	}
+	switch rule.Condition {
+	case "any":
+		return 1
+	case "all":
+		return len(rule.Strings)
+	}
+	n, err := strconv.Atoi(rule.Condition)
+	if err != nil || n < 1 || n > len(rule.Strings) {
+		return 0
+	}
+	return n
+}
+
 // CompileYaraRule compiles pattern strings
 func CompileYaraRule(rule *YaraRule) error {
+	if requiredMatches(rule) == 0 {
+		return fmt.Errorf("invalid rule condition or missing patterns")
+	}
 	for i := range rule.Strings {
 		s := &rule.Strings[i]
+		s.compiled = nil
+		if s.Pattern == "" || (s.IsRegex && s.IsHex) {
+			return fmt.Errorf("invalid pattern %q", s.ID)
+		}
+		if s.IsHex {
+			b, err := hex.DecodeString(strings.ReplaceAll(s.Pattern, " ", ""))
+			if err != nil || len(b) == 0 {
+				return fmt.Errorf("invalid hex pattern %q", s.ID)
+			}
+		}
 		if s.IsRegex {
 			pattern := s.Pattern
 			if s.NoCase {
@@ -271,43 +278,44 @@ func CompileYaraRule(rule *YaraRule) error {
 
 // MatchYaraRule checks if data matches a rule
 func MatchYaraRule(data []byte, rule *YaraRule) *YaraMatch {
+	required := requiredMatches(rule)
+	if required == 0 {
+		return nil
+	}
 	content := string(data)
 	matches := make(map[string][]int)
 
 	for _, s := range rule.Strings {
 		var offsets []int
 
-		if s.IsRegex && s.compiled != nil {
-			locs := s.compiled.FindAllStringIndex(content, -1)
+		if s.Pattern == "" || (s.IsRegex && s.IsHex) {
+			return nil
+		}
+		if s.IsRegex || (s.NoCase && !s.IsHex) {
+			re := s.compiled
+			if !s.IsRegex {
+				// Folding the entire input can change byte offsets in binary data.
+				re, _ = regexp.Compile("(?i)" + regexp.QuoteMeta(s.Pattern))
+			}
+			if re == nil {
+				return nil
+			}
+			locs := re.FindAllStringIndex(content, -1)
 			for _, loc := range locs {
 				offsets = append(offsets, loc[0])
 			}
-		} else if s.IsHex {
-			// Convert hex pattern to bytes and search
-			hexBytes, err := hex.DecodeString(strings.ReplaceAll(s.Pattern, " ", ""))
-			if err == nil {
-				pattern := string(hexBytes)
-				idx := 0
-				for {
-					pos := strings.Index(content[idx:], pattern)
-					if pos == -1 {
-						break
-					}
-					offsets = append(offsets, idx+pos)
-					idx += pos + len(pattern)
-				}
-			}
 		} else {
-			// Plain text search
-			searchContent := content
 			searchPattern := s.Pattern
-			if s.NoCase {
-				searchContent = strings.ToLower(content)
-				searchPattern = strings.ToLower(s.Pattern)
+			if s.IsHex {
+				decoded, err := hex.DecodeString(strings.ReplaceAll(s.Pattern, " ", ""))
+				if err != nil || len(decoded) == 0 {
+					return nil
+				}
+				searchPattern = string(decoded)
 			}
 			idx := 0
 			for {
-				pos := strings.Index(searchContent[idx:], searchPattern)
+				pos := strings.Index(content[idx:], searchPattern)
 				if pos == -1 {
 					break
 				}
@@ -321,21 +329,7 @@ func MatchYaraRule(data []byte, rule *YaraRule) *YaraMatch {
 		}
 	}
 
-	// Check condition
-	matched := false
-	switch rule.Condition {
-	case "any":
-		matched = len(matches) > 0
-	case "all":
-		matched = len(matches) == len(rule.Strings)
-	default:
-		// Assume it's a number
-		var n int
-		fmt.Sscanf(rule.Condition, "%d", &n)
-		matched = len(matches) >= n
-	}
-
-	if !matched {
+	if len(matches) < required {
 		return nil
 	}
 
